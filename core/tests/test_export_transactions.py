@@ -73,6 +73,70 @@ Date Transact ion Detai l Amount($) Balance($)
 """.splitlines()
 
 
+POSTED_ACTIVITY = """Statement Period: 10/31/2026 to 11/30/2026
+Activity
+Date
+Posted Description Debits Credits Balance
+10/31 Beginning Balance $100.00
+11/02 Electronic Withdrawal $10.00 $90.00
+EXAMPLE MERCHANT WEB PMTS 261102
+11/02 Electronic Deposit $20.00 $110.00
+EXAMPLE EMPLOYER PAYROLL 261102
+11/03 Electronic Withdrawal $5.00 $105.00
+© Example Bank. Page 1 of 2
+Statement Period
+Activity (continued)
+Date
+Posted Description Debits Credits Balance
+11/04 Debit Card Purchase $3.00 $102.00
+TOTAL WINE EXAMPLE 1234
+11/30 Interest Paid $0.01 $102.01
+11/30 Ending Balance $102.01
+Interest Earned
+""".splitlines()
+
+
+def test_posted_activity_keeps_the_detail_below_a_generic_description():
+    s = xt.parse_statement(POSTED_ACTIVITY)
+    assert s["status"] == "reconciled, balance column"
+    assert [(t["description"], t["amount"], t["balance"]) for t in s["transactions"]] == [
+        ("Electronic Withdrawal - EXAMPLE MERCHANT WEB PMTS 261102", -10.0, 90.0),
+        ("Electronic Deposit - EXAMPLE EMPLOYER PAYROLL 261102", 20.0, 110.0),
+        ("Electronic Withdrawal", -5.0, 105.0),
+        ("Debit Card Purchase - TOTAL WINE EXAMPLE 1234", -3.0, 102.0),
+        ("Interest Paid", .01, 102.01),
+    ]
+    assert [t["line"] for t in s["transactions"]] == [5, 7, 9, 15, 17]
+
+
+def test_other_activity_tables_do_not_pick_up_the_second_line():
+    lines = [line.replace("Posted Description", "Date Description") for line in POSTED_ACTIVITY]
+    original = xt.parse_statement(lines)
+    enriched = xt.parse_statement(POSTED_ACTIVITY)
+    assert [t["description"] for t in original["transactions"]] == [
+        "Electronic Withdrawal", "Electronic Deposit", "Electronic Withdrawal",
+        "Debit Card Purchase", "Interest Paid",
+    ]
+    assert [{k: v for k, v in t.items() if k != "description"} for t in original["transactions"]] == [
+        {k: v for k, v in t.items() if k != "description"} for t in enriched["transactions"]
+    ]
+    assert {k: v for k, v in original.items() if k != "transactions"} == {
+        k: v for k, v in enriched.items() if k != "transactions"
+    }
+
+
+def test_posted_activity_does_not_attach_a_free_standing_paragraph():
+    lines = [
+        "Posted Description Debits Credits Balance",
+        "11/02 Electronic Withdrawal $10.00 $90.00",
+        "Your statement includes details of your account",
+        "Please retain this information for your records",
+        "© Example Bank. Page 1 of 1",
+    ]
+    rows = xt.read_transactions(lines, 2026, (2026, 11))
+    assert len(rows) == 1 and rows[0]["description"] == "Electronic Withdrawal"
+
+
 def test_amount_tokens_in_every_shape_a_statement_prints():
     f = xt.parse_amount_token
     assert f("$1,234.56") == 1234.56 and f("1,234.56") == 1234.56

@@ -67,7 +67,7 @@ except ImportError as e:
 
 INDEX_SUFFIX = " Document Index.csv"
 CACHE_NAME = ".transactions-cache.json"
-CACHE_VERSION = 9      # 2: the index date drives the year, #29. 3: split decimals, empty brackets, #32. 4: sidebar bleed, neighbor descriptions. 5: dates checked against the period. 6: credits signed by their heading, #32. 7: scattered lines rebuilt, #32. 8: rebuilt by touching characters, not bands of height, #32. 9: a longer piece of a scattered row rebuilt with it, #32
+CACHE_VERSION = 10     # 2: the index date drives the year, #29. 3: split decimals, empty brackets, #32. 4: sidebar bleed, neighbor descriptions. 5: dates checked against the period. 6: credits signed by their heading, #32. 7: scattered lines rebuilt, #32. 8: rebuilt by touching characters, not bands of height, #32. 9: a longer piece of a scattered row rebuilt with it, #32. 10: continuation descriptions in the posted activity table.
 
 # -- shapes -----------------------------------------------------------------------
 _MON = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
@@ -343,6 +343,56 @@ def _is_summary_line(desc: str) -> bool:
     return True
 
 
+_POSTED_ACTIVITY_HEADER = re.compile(
+    r"^(?:date\s+)?posted\s+description\s+debits\s+credits\s+balance$", re.I)
+_POSTED_ACTIVITY_BOUNDARY = re.compile(
+    r"^(?:©|copyright\b|page\s+\d+\b|statement period\b|"
+    r"activity(?:\s*\(continued\))?$|date$|interest earned\b|"
+    r"important deposit account information\b|summary\b|nonsufficient funds fees\b)", re.I)
+
+
+def _posted_activity_descriptions(lines: List[str], txns: List[dict]) -> None:
+    """Some posted-activity tables (Schwab Bank) print a transaction kind on
+    the priced row, and its merchant or payer directly below it. Only the
+    table with this exact header is read that way. A second line must be
+    followed by the next dated row or a recognizable table/page boundary,
+    not by a free-standing paragraph. A row without details keeps its kind.
+    No transaction, amount or source line is added or moved."""
+    at = {t["line"]: t for t in txns}
+    active = False
+    for i, line in enumerate(lines):
+        text = " ".join(line.split())
+        if _POSTED_ACTIVITY_HEADER.fullmatch(text):
+            active = True
+            continue
+        if not active:
+            continue
+        if _POSTED_ACTIVITY_BOUNDARY.match(text):
+            active = False
+            continue
+        t = at.get(i)
+        if t is None:
+            balance = balance_line(line)
+            if balance and balance[0] == "ending":
+                active = False
+            continue
+        if len(t["amounts"]) < 2 or i + 1 >= len(lines):
+            continue
+        detail = " ".join(lines[i + 1].split())
+        if (not detail or detail == t["description"] or DATE_AT_START.match(detail)
+                or _POSTED_ACTIVITY_HEADER.fullmatch(detail)
+                or _POSTED_ACTIVITY_BOUNDARY.match(detail)
+                or (_is_summary_line(detail) and split_trailing_amounts(detail)[1])):
+            continue
+        if i + 2 < len(lines):
+            following = " ".join(lines[i + 2].split())
+            if not (DATE_AT_START.match(following)
+                    or _POSTED_ACTIVITY_HEADER.fullmatch(following)
+                    or _POSTED_ACTIVITY_BOUNDARY.match(following)):
+                continue
+        t["description"] += " - " + detail
+
+
 def read_transactions(lines: List[str], year_hint: Optional[int] = None,
                       period_end: Optional[Tuple[int, int]] = None) -> List[dict]:
     """Every line that has the shape of a transaction, with its line index."""
@@ -376,6 +426,7 @@ def read_transactions(lines: List[str], year_hint: Optional[int] = None,
         t["date"] = d
         t["line"] = i
         out.append(t)
+    _posted_activity_descriptions(lines, out)
     return out
 
 
