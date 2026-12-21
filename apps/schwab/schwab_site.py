@@ -1,4 +1,4 @@
-"""Read the statements gateway for brokerage and charitable accounts. Gateway
+"""Read the statements gateway for brokerage, charitable and bank accounts. Gateway
 headers distinguish charitable IDs. Documents use descriptor-plus-occurrence
 identity because download identifiers are opaque; re-resolve before download.
 The page can contain a trade ticket, so document retrieval uses API requests
@@ -50,6 +50,7 @@ API = {
     "token": "/api/auth/authorize/scope/api",
     "accounts": f"{GATEWAY}/accounts",
     "documents": f"{GATEWAY}/brokerage/documents",
+    "bank_documents": f"{GATEWAY}/banking/documents",
     "download": f"{GATEWAY}/download",
 }
 DOCUMENT_URL_CANDIDATES = [URLS["documents"], URLS["documents_legacy"]]
@@ -149,6 +150,7 @@ TYPE_TAX = "Tax Forms"
 TYPE_LETTERS = "Letters"
 TYPE_CONFIRMS = "Trade Confirms"
 TYPE_REPORTS = "Reports & Plans"
+BANK_STATEMENTS = "BankStatements"
 
 CATEGORY_STATEMENT = "Statement"
 CATEGORY_TAX = "Tax Document"
@@ -450,7 +452,7 @@ def _answer_stopped(what: str, status) -> ListStopped:
 
 
 def list_accounts(page) -> List[dict]:
-    """Every account of this sign-in, from the two lists Charles Schwab has
+    """Every supported account of this sign-in, from the lists Charles Schwab has
     been seen to keep them in. A sign-in with accounts has rows in one of
     them, so no rows, or a row with no id, stops the list (ListStopped)
     rather than leave a short list to be called whole."""
@@ -461,35 +463,48 @@ def list_accounts(page) -> List[dict]:
                  (res.get("text") or "")[:120])
         raise _answer_stopped("accounts", res.get("status"))
     selector = body.get("accountSelectorData")
-    brokerage = selector.get("brokerageAccountList") if isinstance(selector, dict) else None
-    if not isinstance(brokerage, dict):
+    if not isinstance(selector, dict):
         raise ListStopped("the accounts answer holds no list of accounts")
     rows: list = []
-    for key in ("brokerageAccounts", "viewOnlyAccounts"):
-        items = brokerage.get(key)
-        if not items:
+    for group, keys, banking in (
+            ("brokerageAccountList", ("brokerageAccounts", "viewOnlyAccounts"), False),
+            ("bankingAccountList", ("checkingAccounts", "savingAccounts"), True)):
+        section = selector.get(group)
+        if section is None:
             continue
-        if not isinstance(items, list):
+        if not isinstance(section, dict):
             raise ListStopped("a list in the accounts answer could not be read")
-        rows.extend(items)
+        for key in keys:
+            items = section.get(key)
+            if not items:
+                continue
+            if not isinstance(items, list):
+                raise ListStopped("a list in the accounts answer could not be read")
+            rows.extend((a, banking, key) for a in items)
     if not rows:
         raise ListStopped("the accounts answer holds no account")
     out = []
-    seen = set()
-    for a in rows:
+    seen = {}
+    for a, banking, key in rows:
         acct_id = str(a.get("id") or "") if isinstance(a, dict) else ""
         if not acct_id:
             raise ListStopped("a row of the accounts answer has no account id")
         if acct_id in seen:
+            if seen[acct_id] != banking:
+                raise ListStopped("an account id occurs in both banking and brokerage lists")
             continue
-        seen.add(acct_id)
-        nick = a.get("nickName") or a.get("accountType") or "Account"
+        seen[acct_id] = banking
+        # Banking's accountType is a number (unlike the brokerage code).
+        fallback = ("Checking" if key == "checkingAccounts" else "Savings") \
+            if banking else str(a.get("accountType") or "Account")
+        nick = a.get("nickName") or (a.get("accountName") if banking else None) or fallback
         out.append({
             "account_id": acct_id,
             "label": account_label(nick, acct_id[-4:]),
             "nickname": nick,
             "last4": acct_id[-4:],
-            "account_type": a.get("accountType") or "",
+            "account_type": a.get("accountType", "") if banking else (a.get("accountType") or ""),
+            "banking": banking,
             "charitable": bool(a.get("isCharitable")),
             "closed": bool(a.get("isClosed")),
         })
@@ -507,7 +522,10 @@ def _id_headers(accounts: List[dict]) -> Dict[str, str]:
     return headers
 
 
-def _documents_url(from_mdy: str, to_mdy: str) -> str:
+def _documents_url(from_mdy: str, to_mdy: str, banking: bool = False) -> str:
+    if banking:
+        return (f"{API['bank_documents']}?documentTypes=STATEMENTS&timeFrame=Last10Years"
+                f"&fromDate={from_mdy}&toDate={to_mdy}")
     params = "&".join(f"documentTypes={t}" for t in DOCUMENT_TYPE_PARAMS)
     return (f"{API['documents']}?{params}&timeFrame=Last10Years"
             f"&fromDate={from_mdy}&toDate={to_mdy}"
@@ -520,7 +538,20 @@ def list_documents(page, accounts: List[dict],
         return []
     if not from_mdy or not to_mdy:
         from_mdy, to_mdy = lookback_window()
-    res = _gateway_call(page, _documents_url(from_mdy, to_mdy),
+    # The brokerage list can be asked for in one call. The bank page has
+    # been seen to request one checking account at a time; follow that path
+    # without using the account-switching control or endpoint.
+    brokerage = [a for a in accounts if not a.get("banking")]
+    documents = _list_documents(page, brokerage, from_mdy, to_mdy) if brokerage else []
+    for account in accounts:
+        if account.get("banking"):
+            documents.extend(_list_documents(page, [account], from_mdy, to_mdy, banking=True))
+    return documents
+
+
+def _list_documents(page, accounts: List[dict], from_mdy: str, to_mdy: str,
+                    banking: bool = False) -> List[dict]:
+    res = _gateway_call(page, _documents_url(from_mdy, to_mdy, banking),
                         _id_headers(accounts))
     body = res.get("body")
     if res.get("status") != 200 or not isinstance(body, dict):
@@ -534,6 +565,20 @@ def list_documents(page, accounts: List[dict],
     documents = body.get("documents")
     if documents is not None and not isinstance(documents, list):
         raise ListStopped("the documents answer holds no list of documents")
+    if banking:
+        # Each bank list was asked for by its account id. Do not assign a
+        # statement to that account unless the row itself agrees.
+        account_id = accounts[0]["account_id"]
+        if not isinstance(documents, list) or any(
+                not isinstance(d, dict)
+                or not isinstance(d.get("accountDisplayName"), str)
+                or account_id_from_display(d["accountDisplayName"]) != account_id
+                or d.get("type") != TYPE_STATEMENTS
+                for d in documents):
+            raise ListStopped("the banking documents answer could not be read for the requested account")
+        # The site's bank statement viewer sends this document type even
+        # though the list labels its rows "Statements".
+        return [dict(d, onDemandDocumentType=BANK_STATEMENTS) for d in documents]
     return [d for d in (documents or []) if isinstance(d, dict)]
 
 
@@ -564,6 +609,7 @@ def document_descriptor(doc: dict) -> Tuple[str, str, str, str]:
 def collect_documents(page) -> List[dict]:
     accounts = list_accounts(page)
     label_for_id = {a["account_id"]: a["label"] for a in accounts}
+    banking_ids = {a["account_id"] for a in accounts if a.get("banking")}
     docs = list_documents(page, accounts)
     log.info("Schwab: %d document(s) across %d account(s)", len(docs), len(accounts))
     out = []
@@ -577,6 +623,7 @@ def collect_documents(page) -> List[dict]:
         out.append({
             "account": label_for_id.get(acct_id) or account_label("Account", acct_id[-4:]),
             "account_id": acct_id,
+            "banking": acct_id in banking_ids,
             "doc_type": desc[0],
             "on_demand_type": doc.get("onDemandDocumentType") or "",
             "document_id": doc.get("documentId") or "",
@@ -594,10 +641,10 @@ def _write_if_pdf(data: bytes, out_path: Path) -> bool:
 
 
 def listed_alike(page, account_id: str, charitable: bool, doc_type: str,
-                 title: str, date: str) -> List[dict]:
+                 title: str, date: str, banking: bool = False) -> List[dict]:
     """Every document a fresh list for that day gives with this type, title
     and account, in the order it gives them."""
-    account = {"account_id": account_id, "charitable": charitable}
+    account = {"account_id": account_id, "charitable": charitable, "banking": banking}
     day = mdy(date)
     try:
         docs = list_documents(page, [account], from_mdy=day, to_mdy=day)
@@ -642,8 +689,11 @@ def fetch_pdf(page, doc: dict) -> Tuple[int, bytes]:
         "documentId": doc.get("documentId") or "",
         "documentName": doc.get("documentName") or "",
         "documentType": doc.get("onDemandDocumentType") or doc.get("type") or "",
-        "downloadFileType": "PDF",
     }
+    # The bank statement viewer asks for the same opaque document id using
+    # BankStatements, but does not send downloadFileType.
+    if body["documentType"] != BANK_STATEMENTS:
+        body["downloadFileType"] = "PDF"
 
     def attempt(token: str):
         return _retrying(page, lambda: intake.evaluate(page, _DOWNLOAD_JS, {
@@ -670,7 +720,8 @@ def download_document(page, account_id: str, charitable: bool, doc_type: str,
                       title: str, date: str, out_path: Path,
                       document_id: str = "", on_demand_type: str = "",
                       alone: bool = False,
-                      place: Optional[Tuple[int, int]] = None) -> Tuple[str, str]:
+                      place: Optional[Tuple[int, int]] = None,
+                      banking: bool = False) -> Tuple[str, str]:
     """Save the document whose record keeps `document_id` to out_path.
 
     Answers the id of the document saved, and "" with why when none was.
@@ -683,7 +734,7 @@ def download_document(page, account_id: str, charitable: bool, doc_type: str,
     run whose own list surely numbered it, its place in a list of as many
     alike (`place`, as (place, count)), for ids that change with every
     list."""
-    alike = listed_alike(page, account_id, charitable, doc_type, title, date)
+    alike = listed_alike(page, account_id, charitable, doc_type, title, date, banking=banking)
     own = [doc for doc in alike
            if document_id and (doc.get("documentId") or "") == document_id]
     tries = list(own)

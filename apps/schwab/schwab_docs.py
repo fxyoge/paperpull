@@ -58,7 +58,7 @@ class Document:
     def __init__(self, title="", category="", summary="", date="", period="",
                  href="", confidence="", account="", account_id="",
                  last4="", charitable=False, doc_type="", on_demand_type="",
-                 document_id="", occurrence=0, **kw):
+                 document_id="", occurrence=0, banking=False, **kw):
         self.title = title
         self.account = account
         self.account_id = account_id
@@ -66,6 +66,7 @@ class Document:
 
 
         self.charitable = charitable
+        self.banking = banking
         self.category = category
         self.summary = summary
         self.date = date
@@ -383,6 +384,7 @@ class App:
                        confidence=confidence, account=account,
                        account_id=account_id, last4=account_id[-4:],
                        charitable=account_id in charitable_ids,
+                       banking=bool(d.get("banking")),
                        doc_type=d.get("doc_type") or "",
                        on_demand_type=d.get("on_demand_type") or "",
                        document_id=d.get("document_id") or "",
@@ -605,7 +607,8 @@ class App:
                                             document_id=doc.document_id,
                                             on_demand_type=doc.on_demand_type,
                                             alone=alone,
-                                            place=getattr(self, "_placed", {}).get(doc.key))
+                                            place=getattr(self, "_placed", {}).get(doc.key),
+                                            banking=doc.banking)
         if not taken and why:
             # Refused rather than guessed, so nothing is saved twice and no
             # document is marked done while another is never taken. A
@@ -936,6 +939,7 @@ class App:
                 info["error"] = "the list stopped"
             info["accounts_api"] = [{"label": site.redact_label(a["label"]),
                                      "account_type": a["account_type"],
+                                     "banking": bool(a.get("banking")),
                                      "charitable": a["charitable"],
                                      "closed": a["closed"]}
                                     for a in accounts]
